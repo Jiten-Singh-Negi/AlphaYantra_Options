@@ -1,0 +1,34 @@
+# ── Databases and Data Caches ──
+*.db
+*.parquet
+data/cache/
+data/bhavcopy/
+
+# ── Saved ML Models ──
+*.pkl
+*.pt
+models/saved/
+
+# ── Python Cache ──
+__pycache__/
+*.pyc
+*.pyo
+
+# ── Virtual Environments ──
+venv/
+env/
+
+# ── Environment Variables / API Keys ──
+.env
+
+# ── Logs & Live Ledgers (DO NOT TRACK) ──
+logs/
+*.log
+paper_trades.json
+paper_pnl.json
+drift_log.json
+
+# ── Risk State (Updates Daily/Weekly) ──
+risk/config.json
+risk/daily_state.json
+risk/weekly_state.json
