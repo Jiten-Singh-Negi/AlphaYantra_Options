@@ -2805,7 +2805,6 @@ class CatBoostBarrierModel:
             l2_leaf_reg    = l2_leaf_reg,
             loss_function  = "MultiClass",
             eval_metric    = "Accuracy",
-            class_names    = ["lower", "timeout", "upper"],
             random_seed    = random_seed,
             verbose        = 0,
             od_type        = "Iter",

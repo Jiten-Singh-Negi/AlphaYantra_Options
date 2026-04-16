@@ -236,6 +236,55 @@ except Exception as e:
     import traceback; traceback.print_exc()
     print(f"ERR options/chain.py: {e}")
 
+# Test 7: telemetry/bridge.py + get_live_state()
+try:
+    from telemetry.bridge import TelemetryBridge
+    from options.options_engine import ExecutionEngine
+
+    # Test TelemetryBridge with no engine (mock mode)
+    bridge = TelemetryBridge()
+    snap = bridge._collect_snapshot()
+    assert snap["type"] == "telemetry"
+    assert "engine" in snap
+    assert "risk" in snap
+    assert "drift" in snap
+    assert snap["engine"]["engine_state"] == "PAPER_ONLY"  # mock fallback
+    print("  TelemetryBridge (mock) OK")
+
+    # Test get_live_state on ExecutionEngine
+    eng = ExecutionEngine(portfolio_equity=500_000, symbol="NIFTY")
+    state = eng.get_live_state()
+    assert state["engine_state"] == "PAPER_ONLY"
+    assert state["symbol"] == "NIFTY"
+    assert "portfolio" in state
+    assert "greeks_limits" in state
+    assert "sniper" in state
+    assert "cvar" in state
+    assert state["portfolio"]["n_positions"] == 0
+    assert state["greeks_limits"]["max_net_delta"] == 50.0
+    assert state["sniper"]["peg_ratio"] == 0.30
+    assert state["cvar"]["portfolio_equity"] == 500_000
+    print("  get_live_state() OK")
+
+    # Test bridge with real engine
+    bridge2 = TelemetryBridge(engine=eng)
+    snap2 = bridge2._collect_snapshot()
+    assert snap2["engine"]["engine_state"] == "PAPER_ONLY"
+    assert snap2["engine"]["symbol"] == "NIFTY"
+    print("  TelemetryBridge (with engine) OK")
+
+    # Test bridge stats
+    stats = bridge2.get_stats()
+    assert stats["running"] == False  # not started
+    assert stats["snapshot_hz"] == 10
+    print("  Bridge stats OK")
+
+    print("OK  telemetry/bridge.py + get_live_state()")
+except Exception as e:
+    errors.append(f"telemetry: {e}")
+    import traceback; traceback.print_exc()
+    print(f"ERR telemetry/bridge.py: {e}")
+
 # Summary
 print()
 if errors:
@@ -244,5 +293,5 @@ if errors:
         print(f"  x {e}")
     sys.exit(1)
 else:
-    print("All 6 v9 module smoke tests PASSED")
+    print("All 7 v9 module smoke tests PASSED")
     sys.exit(0)

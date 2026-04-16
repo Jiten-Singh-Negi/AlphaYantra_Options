@@ -282,6 +282,7 @@ class InfraDriftTracker:
             "avg_latency_ms":  round(avg_latency, 1),
             "max_latency_ms":  round(max_latency, 1),
             "drops_per_min":   recent_drops,
+            "n_samples":       len(self._latencies_ms),  # FIX: required for zero-log skipping check
             "alert_latency":   alert_latency,
             "alert_drops":     alert_drops,
             "alert":           alert_latency or alert_drops,
@@ -465,6 +466,18 @@ class DriftMonitor:
                 self._trigger_auto_resume()
 
         # ── Log to JSONL ─────────────────────────────────────────────────────
+        # FIX: Avoid "zero state" log spam during market off-hours.
+        # Only log if we have actual data (>0 samples) OR if there is an alert.
+        has_data = (
+            len(psi_report.get("feature_psi", {})) > 0 or
+            concept_report.get("n_samples", 0) > 0 or
+            infra_report.get("n_samples", 0) > 0  # if infra tracks n_samples
+        )
+        
+        if not has_data and not any_alert:
+            # Skip logging empty state to save disk space
+            return
+
         log_entry = {
             "ts":          ts,
             "trigger":     trigger,

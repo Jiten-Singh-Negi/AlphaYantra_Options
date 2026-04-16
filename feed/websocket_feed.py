@@ -606,7 +606,11 @@ def create_feed(
     if broker == "shoonya":
         return ShoonyaFeed(**common, **kwargs)
     elif broker == "dhan":
-        return DhanFeed(**common, **kwargs)
+        # Map the generic .env variables to Dhan's exact expected names
+        # We drop **kwargs here to prevent unused args (like password) from crashing it
+        c_id = kwargs.get("user_id")
+        token = kwargs.get("api_key")
+        return DhanFeed(client_id=c_id, access_token=token, **common)
     elif broker == "simulation":
         feed = ShoonyaFeed(**common)   # ShoonyaFeed falls back to simulation
         return feed

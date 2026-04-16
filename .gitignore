@@ -3,6 +3,8 @@
 *.parquet
 data/cache/
 data/bhavcopy/
+data/drift_log.jsonl
+data/bhavcopy_cache/
 
 # ── Saved ML Models ──
 *.pkl
@@ -32,3 +34,5 @@ drift_log.json
 risk/config.json
 risk/daily_state.json
 risk/weekly_state.json
+risk/engine_state.json
+catboost_info/

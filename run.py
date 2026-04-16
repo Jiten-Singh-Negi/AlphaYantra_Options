@@ -335,7 +335,7 @@ class AlphaYantraV9Engine:
             IsotonicCalibrator, ConformalQuantileLGBM, QuantileLGBMModel,
             HMMRegimeDetector, MetaLearner,
         )
-        model_dir = Path("models/saved")
+        model_dir = Path("models/saved/default")
 
         # AttentionTCN
         self.attn_tcn_model = None
@@ -344,7 +344,7 @@ class AlphaYantraV9Engine:
             from models.ml_engine import AlphaYantraML
             base = AlphaYantraML("default")
             if (model_dir / "attn_tcn.pt").exists():
-                n_feat = 79   # from existing feature_cols
+                n_feat = 12   # Updated to 12 features for options specifically
                 self.attn_tcn_model = AttentionTCNModel(n_features=n_feat)
                 self.attn_tcn_model.load_state_dict(
                     torch.load(model_dir / "attn_tcn.pt", map_location="cpu")
@@ -490,7 +490,7 @@ class AlphaYantraV9Engine:
                     candles_df = self.live_feed.get_candles(self.symbol)
                     if len(candles_df) >= 30:
                         from models.ml_engine import AlphaYantraML
-                        X_scaled = self._build_tcn_features(candles_df)
+                        X_scaled = self._build_tcn_features(candles_df, grid_feat, cnn_result, chain)
                         if X_scaled is not None and len(X_scaled) >= 30:
                             dp, iv_arr, _ = attn_tcn_predict_batched(
                                 self.attn_tcn_model, X_scaled, seq_len=30, batch_size=1
@@ -628,28 +628,53 @@ class AlphaYantraV9Engine:
 
     # ── Feature builders ──────────────────────────────────────────────────────
 
-    def _build_tcn_features(self, candles_df):
+    def _build_tcn_features(self, candles_df, grid_feat: dict, cnn_result: dict, chain):
         """
-        Build the feature matrix for AttentionTCN from 15-min candle data.
-        Uses the same feature_cols as AlphaYantraML for consistency.
+        Build the 12-dim feature matrix for AttentionTCN.
+        Features: [spot_norm, iv, max_iv, ret_1d, ret_5d, rv_5d, rv_20d, 
+                   iv_change_1d, iv_change_5d, pcr, fear, skew]
         """
         try:
             import numpy as np
-            from strategies.indicators import compute_indicators, IndicatorConfig
-            cfg = IndicatorConfig()
-            df  = compute_indicators(candles_df.copy(), cfg)
-            # Get only numeric features the ML engine expects
-            from models.ml_engine import AlphaYantraML
-            ml  = AlphaYantraML.__new__(AlphaYantraML)
-            ml.__init__("default")
-            if hasattr(ml, "feature_cols") and ml.feature_cols:
-                cols = [c for c in ml.feature_cols if c in df.columns]
-                if cols:
-                    return df[cols].fillna(0).values
-            # Fallback: return raw OHLCV + volume as features
-            cols = ["Open", "High", "Low", "Close", "Volume"]
-            return df[cols].fillna(0).values
-        except Exception:
+            import pandas as pd
+            
+            close_prices = candles_df['Close'].values
+            n = len(close_prices)
+            
+            # 25 bars ~ 1 trading day (15 min)
+            ret_1d_series = pd.Series(close_prices).pct_change(25).fillna(0).values
+            ret_5d_series = pd.Series(close_prices).pct_change(125).fillna(0).values
+            
+            ret_1bar = pd.Series(close_prices).pct_change(1).fillna(0)
+            rv_5d = ret_1bar.rolling(125, min_periods=5).std().fillna(0).values * np.sqrt(252 * 25)
+            rv_20d = ret_1bar.rolling(500, min_periods=20).std().fillna(0).values * np.sqrt(252 * 25)
+            
+            expanding_mean = pd.Series(close_prices).expanding(min_periods=1).mean().values
+            spot_norm_series = close_prices / np.maximum(expanding_mean, 1.0)
+            
+            iv = grid_feat.get("vol_grid_atm_iv", 0.0)
+            max_iv = grid_feat.get("vol_grid_max_iv", iv * 1.5)
+            iv_change_1d = iv - self._last_iv
+            iv_change_5d = iv_change_1d * 5  # Approximation
+            
+            features = np.zeros((n, 12), dtype=np.float32)
+            features[:, 0] = spot_norm_series
+            features[:, 1] = iv
+            features[:, 2] = max_iv
+            features[:, 3] = ret_1d_series
+            features[:, 4] = ret_5d_series
+            features[:, 5] = rv_5d
+            features[:, 6] = rv_20d
+            features[:, 7] = iv_change_1d
+            features[:, 8] = iv_change_5d
+            features[:, 9] = chain.pcr
+            features[:, 10] = cnn_result.get("fear_score", 0.5)
+            features[:, 11] = cnn_result.get("skew_dir", 0.0)
+                
+            features = np.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
+            return features
+        except Exception as e:
+            print(f"  ⚠️  TCN Builder error: {e}")
             return None
 
     def _build_catboost_features(self, chain, grid_feat: dict, fear_score: float):

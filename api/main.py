@@ -7,11 +7,11 @@ Fixes applied:
   ✅ /train    — uses correct v3 kwargs (no horizon/threshold/skip_lstm)
   ✅ TrainRequest — removed obsolete v2 fields
 """
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi import FastAPI, HTTPException, BackgroundTasks, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import Optional, List
-import json, os
+import asyncio, json, os, threading
 from pathlib import Path
 from datetime import datetime
 from loguru import logger
@@ -29,10 +29,13 @@ from options.chain         import OptionsChain
 from feed.live_feed        import LiveFeed, is_market_open, DEFAULT_WATCHLIST
 from risk.manager          import RiskManager
 from dashboard.app         import router as dashboard_router
+from dashboard.telemetry   import router as telemetry_dashboard_router
+from telemetry.bridge      import TelemetryBridge
 
 app = FastAPI(title="AlphaYantra v3", version="3.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 app.include_router(dashboard_router)
+app.include_router(telemetry_dashboard_router)
 
 _ml_model        = None
 _news_engine     = None
@@ -41,6 +44,9 @@ _live_feed       = None
 _risk_manager    = None
 _training_status = {"status": "idle", "progress": 0, "message": ""}
 _vix_cache       = {"series": None, "fetched_at": None}   # cached VIX series
+_telemetry_bridge: Optional[TelemetryBridge] = None
+_telemetry_lock  = threading.Lock()  # guards singleton init
+_broadcast_task  = None  # reference to the broadcast asyncio task
 
 STRATEGY_DIR = Path("strategies/saved")
 STRATEGY_DIR.mkdir(parents=True, exist_ok=True)
@@ -82,6 +88,16 @@ def get_risk_manager() -> RiskManager:
     if _risk_manager is None:
         _risk_manager = RiskManager()
     return _risk_manager
+
+def get_telemetry_bridge() -> TelemetryBridge:
+    global _telemetry_bridge
+    with _telemetry_lock:
+        if _telemetry_bridge is None:
+            _telemetry_bridge = TelemetryBridge(
+                risk_manager=get_risk_manager(),
+            )
+            _telemetry_bridge.start()
+    return _telemetry_bridge
 
 def get_india_vix_series() -> Optional[pd.Series]:
     """
@@ -204,10 +220,11 @@ def _strategy_to_cfg(s: StrategyConfig) -> IndicatorConfig:
 # ── Core endpoints ──────────────────────────────────────────────────────
 
 @app.get("/health")
-async def health():
+def health():
     m = get_ml_model()
     f = get_live_feed()
-    r = get_risk_manager()
+    with _kill_switch_lock:
+        risk_snap = get_risk_manager().get_status()
     return {
         "status":         "ok",
         "timestamp":      datetime.now().isoformat(),
@@ -218,7 +235,7 @@ async def health():
         "cv_folds":       len(m.cv_metrics),
         "feed_running":   f._running,
         "feed_symbols":   len(f.latest_quotes),
-        "risk_status":    r.get_status(),
+        "risk_status":    risk_snap,
         "india_vix":      get_live_vix(),
     }
 
@@ -619,24 +636,42 @@ async def feed_status():
 
 # ── Risk ─────────────────────────────────────────────────────────────────
 
+_kill_switch_lock = threading.Lock()
+
 @app.get("/risk/status")
-async def risk_status():
-    return get_risk_manager().get_status()
+def risk_status():
+    with _kill_switch_lock:
+        return get_risk_manager().get_status()
+
+@app.post("/risk/kill-switch/toggle")
+def risk_kill_toggle():
+    """Atomic kill-switch toggle — server reads & flips in one operation under lock."""
+    with _kill_switch_lock:
+        rm = get_risk_manager()
+        if rm.config.kill_switch:
+            rm.deactivate_kill_switch()
+            return {"kill_switch": False, "action": "deactivated"}
+        else:
+            rm.activate_kill_switch(reason="Dashboard toggle")
+            return {"kill_switch": True, "action": "activated"}
 
 @app.post("/risk/kill-switch/activate")
-async def activate_kill(reason: str = "Manual"):
-    get_risk_manager().activate_kill_switch(reason)
-    return {"kill_switch": True, "reason": reason}
+def activate_kill(reason: str = "Manual"):
+    with _kill_switch_lock:
+        get_risk_manager().activate_kill_switch(reason)
+        return {"kill_switch": True, "reason": reason}
 
 @app.post("/risk/kill-switch/deactivate")
-async def deactivate_kill():
-    get_risk_manager().deactivate_kill_switch()
-    return {"kill_switch": False}
+def deactivate_kill():
+    with _kill_switch_lock:
+        get_risk_manager().deactivate_kill_switch()
+        return {"kill_switch": False}
 
 @app.get("/risk/config")
-async def get_risk_config():
+def get_risk_config():
     from dataclasses import asdict
-    return asdict(get_risk_manager().config)
+    with _kill_switch_lock:
+        return asdict(get_risk_manager().config)
 
 
 # ── Paper trading ────────────────────────────────────────────────────────
@@ -757,6 +792,87 @@ async def bhavcopy_update(background_tasks: BackgroundTasks):
         BhavcopyScraper().update()
     background_tasks.add_task(_update)
     return {"status": "started", "message": "Bhavcopy update running in background"}
+
+
+
+# ── Telemetry WebSocket ──────────────────────────────────────────────────
+
+@app.websocket("/ws/telemetry")
+async def telemetry_ws(ws: WebSocket):
+    """
+    WebSocket endpoint for 10 Hz engine telemetry.
+    Streams the full engine brain state as JSON.
+    """
+    bridge = get_telemetry_bridge()
+    await ws.accept()
+    await bridge.register(ws)
+    try:
+        # Keep the connection alive — the broadcast_loop pushes data
+        while True:
+            # Wait for client pings / keep-alive
+            try:
+                await asyncio.wait_for(ws.receive_text(), timeout=30.0)
+            except asyncio.TimeoutError:
+                # Send a ping-like empty frame to check liveness
+                try:
+                    await ws.send_text('{"type":"ping"}')
+                except Exception:
+                    break
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        logger.warning(f"Telemetry WebSocket error: {e}")
+    finally:
+        await bridge.unregister(ws)
+
+
+@app.get("/telemetry/snapshot")
+async def telemetry_snapshot():
+    """HTTP polling fallback — returns the latest telemetry snapshot."""
+    bridge = get_telemetry_bridge()
+    return bridge.latest_snapshot or {"status": "no_data"}
+
+
+@app.get("/telemetry/stats")
+async def telemetry_stats():
+    """Diagnostic info about the telemetry bridge."""
+    bridge = get_telemetry_bridge()
+    return bridge.get_stats()
+
+
+# ── Lifecycle ────────────────────────────────────────────────────────────────
+
+@app.on_event("startup")
+async def startup_event():
+    """Start the telemetry broadcast loop as a managed asyncio task."""
+    global _broadcast_task
+    bridge = get_telemetry_bridge()
+    _broadcast_task = asyncio.create_task(bridge.broadcast_loop())
+    # Log exceptions from the broadcast task instead of silently losing them
+    def _on_broadcast_done(task):
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc:
+            logger.error(f"Telemetry broadcast loop crashed: {exc}")
+    _broadcast_task.add_done_callback(_on_broadcast_done)
+    logger.info("Telemetry broadcast loop started")
+
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    """Gracefully stop the telemetry bridge and cancel broadcast task."""
+    global _broadcast_task
+    if _broadcast_task is not None and not _broadcast_task.done():
+        _broadcast_task.cancel()
+        try:
+            await _broadcast_task
+        except asyncio.CancelledError:
+            pass
+        _broadcast_task = None
+    bridge = get_telemetry_bridge()
+    bridge.stop()
+    logger.info("Telemetry bridge stopped")
 
 
 if __name__ == "__main__":
